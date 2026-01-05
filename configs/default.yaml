@@ -1,0 +1,49 @@
+# DACS Phase 1 Configuration
+# Proxy Model Training Settings
+
+# Model settings
+model:
+  name: "resnet18_proxy"
+  visual_encoder: "resnet18"
+  pretrained_backbone: true
+  hidden_dim: 512
+  action_dim: 7  # 6 DoF + gripper for typical robot arms
+
+# Dataset settings
+data:
+  # LeRobot dataset name or HuggingFace repo_id
+  # Available: aloha_static_coffee, aloha_mobile_cabinet, droid, etc.
+  # See dacs/dataset.py for full list or use any lerobot/* repo
+  dataset_name: "aloha_static_coffee"
+  image_size: 224
+  batch_size: 64
+  num_workers: 4
+  pin_memory: true
+  normalize_actions: true
+
+# Training settings
+training:
+  epochs: 1  # Phase 1: Only 1 epoch for proxy model
+  learning_rate: 1.0e-4
+  weight_decay: 1.0e-5
+  optimizer: "adamw"
+  scheduler: "cosine"
+  warmup_steps: 500
+  gradient_clip: 1.0
+  seed: 42
+
+# Scoring settings
+scoring:
+  metric: "action_error"  # Options: "action_error", "action_entropy"
+  top_k_percent: 30  # Keep top 30% "hard" samples
+  output_dir: "scored_data"
+
+# Logging
+logging:
+  use_wandb: false
+  project_name: "dacs-phase1"
+  log_interval: 100
+  save_interval: 1000
+
+# Hardware
+device: "cuda"  # or "mps" for Apple Silicon, "cpu" for CPU

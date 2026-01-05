@@ -1,0 +1,381 @@
+"""
+Action Scorer for DACS Phase 2.
+
+Computes "Dynamics Surprise" scores for each training sample using the
+trained proxy model. High scores indicate "hard" samples that should be
+included in the coreset.
+"""
+
+import os
+from typing import Dict, List, Tuple, Optional, Any
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Dataset, Subset
+from tqdm import tqdm
+import json
+
+from dacs.model import ProxyModel, ProxyModelDiscrete
+
+
+class ActionScorer:
+    """
+    Scores training samples by action prediction error.
+
+    After the proxy model is trained, this class runs inference over the
+    entire dataset and computes a "surprise score" for each sample.
+
+    Two scoring metrics are supported:
+    1. Action Error (L2): How much the proxy's prediction differs from ground truth
+    2. Action Entropy: How uncertain the proxy is about the action (discrete model only)
+    """
+
+    def __init__(
+        self,
+        model: ProxyModel,
+        device: str = "cuda",
+        metric: str = "action_error",
+    ):
+        """
+        Args:
+            model: Trained proxy model
+            device: Device to run scoring on
+            metric: Scoring metric ("action_error" or "action_entropy")
+        """
+        self.model = model
+        self.device = device
+        self.metric = metric
+
+        self.model.eval()
+        self.model.to(device)
+
+    def score_dataset(
+        self,
+        dataloader: DataLoader,
+        show_progress: bool = True,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Score all samples in the dataset.
+
+        Args:
+            dataloader: DataLoader for the dataset to score
+            show_progress: Whether to show a progress bar
+
+        Returns:
+            Tuple of:
+                - indices: Sample indices [N]
+                - scores: Surprise scores [N]
+        """
+        all_indices = []
+        all_scores = []
+
+        iterator = tqdm(dataloader, desc="Scoring samples") if show_progress else dataloader
+
+        with torch.no_grad():
+            for batch in iterator:
+                images = batch["image"].to(self.device)
+                target_actions = batch["action"].to(self.device)
+                indices = batch["index"]
+
+                # Compute scores based on metric
+                if self.metric == "action_error":
+                    scores = self._compute_action_error(images, target_actions)
+                elif self.metric == "action_entropy":
+                    if isinstance(self.model, ProxyModelDiscrete):
+                        scores = self.model.compute_entropy(images)
+                    else:
+                        raise ValueError(
+                            "action_entropy metric requires ProxyModelDiscrete"
+                        )
+                else:
+                    raise ValueError(f"Unknown metric: {self.metric}")
+
+                all_indices.extend(indices.cpu().numpy())
+                all_scores.extend(scores.cpu().numpy())
+
+        return np.array(all_indices), np.array(all_scores)
+
+    def _compute_action_error(
+        self,
+        images: torch.Tensor,
+        target_actions: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute L2 action prediction error."""
+        predicted_actions = self.model(images)
+        error = torch.norm(predicted_actions - target_actions, p=2, dim=1)
+        return error
+
+    def select_coreset(
+        self,
+        indices: np.ndarray,
+        scores: np.ndarray,
+        top_k_percent: float = 30.0,
+    ) -> np.ndarray:
+        """
+        Select the top-k% "hardest" samples.
+
+        Args:
+            indices: Sample indices
+            scores: Surprise scores for each sample
+            top_k_percent: Percentage of samples to keep (0-100)
+
+        Returns:
+            Indices of selected "hard" samples
+        """
+        k = int(len(indices) * (top_k_percent / 100.0))
+
+        # Get indices of top-k highest scores
+        top_k_positions = np.argsort(scores)[-k:]
+
+        selected_indices = indices[top_k_positions]
+
+        print(f"Selected {len(selected_indices)} samples ({top_k_percent}% of {len(indices)})")
+        print(f"Score threshold: {scores[top_k_positions[0]]:.4f}")
+        print(f"Score range in coreset: [{scores[top_k_positions].min():.4f}, "
+              f"{scores[top_k_positions].max():.4f}]")
+
+        return selected_indices
+
+    def save_scores(
+        self,
+        indices: np.ndarray,
+        scores: np.ndarray,
+        output_path: str,
+    ):
+        """
+        Save scores to a file.
+
+        Args:
+            indices: Sample indices
+            scores: Surprise scores
+            output_path: Path to save the scores
+        """
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+
+        data = {
+            "indices": indices.tolist(),
+            "scores": scores.tolist(),
+            "metric": self.metric,
+        }
+
+        with open(output_path, "w") as f:
+            json.dump(data, f)
+
+        print(f"Saved scores to {output_path}")
+
+    @staticmethod
+    def load_scores(path: str) -> Tuple[np.ndarray, np.ndarray, str]:
+        """
+        Load scores from a file.
+
+        Args:
+            path: Path to the scores file
+
+        Returns:
+            Tuple of (indices, scores, metric)
+        """
+        with open(path, "r") as f:
+            data = json.load(f)
+
+        return (
+            np.array(data["indices"]),
+            np.array(data["scores"]),
+            data["metric"],
+        )
+
+
+class CoresetDataset(Dataset):
+    """
+    A dataset that wraps another dataset and only returns samples
+    from a selected coreset of indices.
+    """
+
+    def __init__(
+        self,
+        base_dataset: Dataset,
+        selected_indices: np.ndarray,
+    ):
+        """
+        Args:
+            base_dataset: The original full dataset
+            selected_indices: Indices of samples to include in the coreset
+        """
+        self.base_dataset = base_dataset
+        self.selected_indices = selected_indices
+
+        # Create mapping from coreset index to base index
+        self.index_mapping = {i: idx for i, idx in enumerate(selected_indices)}
+
+    def __len__(self) -> int:
+        return len(self.selected_indices)
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        base_idx = self.index_mapping[idx]
+        return self.base_dataset[base_idx]
+
+
+def score_and_select_coreset(
+    model: ProxyModel,
+    dataset: Dataset,
+    config: Dict[str, Any],
+    device: str = "cuda",
+    output_dir: str = "scored_data",
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    High-level function to score a dataset and select the coreset.
+
+    Args:
+        model: Trained proxy model
+        dataset: Dataset to score
+        config: Configuration dictionary
+        device: Device to run scoring on
+        output_dir: Directory to save results
+
+    Returns:
+        Tuple of (all_indices, all_scores, selected_indices)
+    """
+    scoring_config = config.get("scoring", {})
+    metric = scoring_config.get("metric", "action_error")
+    top_k = scoring_config.get("top_k_percent", 30)
+
+    # Create scorer
+    scorer = ActionScorer(model, device=device, metric=metric)
+
+    # Create dataloader for scoring (no shuffle, to preserve indices)
+    dataloader = DataLoader(
+        dataset,
+        batch_size=64,
+        shuffle=False,
+        num_workers=4,
+        pin_memory=True,
+    )
+
+    # Score all samples
+    print(f"Scoring {len(dataset)} samples using {metric} metric...")
+    indices, scores = scorer.score_dataset(dataloader)
+
+    # Select coreset
+    print(f"\nSelecting top {top_k}% hardest samples...")
+    selected_indices = scorer.select_coreset(indices, scores, top_k)
+
+    # Save results
+    os.makedirs(output_dir, exist_ok=True)
+
+    scorer.save_scores(
+        indices,
+        scores,
+        os.path.join(output_dir, "all_scores.json"),
+    )
+
+    np.save(
+        os.path.join(output_dir, "coreset_indices.npy"),
+        selected_indices,
+    )
+
+    # Save summary statistics
+    stats = {
+        "total_samples": len(indices),
+        "coreset_size": len(selected_indices),
+        "top_k_percent": top_k,
+        "metric": metric,
+        "score_mean": float(scores.mean()),
+        "score_std": float(scores.std()),
+        "score_min": float(scores.min()),
+        "score_max": float(scores.max()),
+        "coreset_score_threshold": float(scores[np.argsort(scores)[-len(selected_indices)]]),
+    }
+
+    with open(os.path.join(output_dir, "stats.json"), "w") as f:
+        json.dump(stats, f, indent=2)
+
+    print(f"\nResults saved to {output_dir}/")
+    print(f"Score statistics:")
+    print(f"  Mean: {stats['score_mean']:.4f}")
+    print(f"  Std: {stats['score_std']:.4f}")
+    print(f"  Range: [{stats['score_min']:.4f}, {stats['score_max']:.4f}]")
+
+    return indices, scores, selected_indices
+
+
+def visualize_scores(
+    scores: np.ndarray,
+    selected_indices: np.ndarray,
+    output_path: str = "score_distribution.png",
+):
+    """
+    Visualize the distribution of scores and the selection threshold.
+
+    Args:
+        scores: All scores
+        selected_indices: Indices of selected samples
+        output_path: Path to save the visualization
+    """
+    try:
+        import matplotlib.pyplot as plt
+
+        fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+
+        # Histogram of scores
+        axes[0].hist(scores, bins=50, alpha=0.7, edgecolor="black")
+        threshold = np.sort(scores)[-len(selected_indices)]
+        axes[0].axvline(threshold, color="red", linestyle="--", label=f"Threshold: {threshold:.4f}")
+        axes[0].set_xlabel("Surprise Score")
+        axes[0].set_ylabel("Count")
+        axes[0].set_title("Score Distribution")
+        axes[0].legend()
+
+        # Sorted scores
+        sorted_scores = np.sort(scores)
+        axes[1].plot(sorted_scores, alpha=0.7)
+        threshold_idx = len(scores) - len(selected_indices)
+        axes[1].axhline(threshold, color="red", linestyle="--", label="Threshold")
+        axes[1].axvline(threshold_idx, color="green", linestyle="--", label=f"Coreset Start ({threshold_idx})")
+        axes[1].fill_between(
+            range(threshold_idx, len(scores)),
+            sorted_scores[threshold_idx:],
+            alpha=0.3,
+            color="green",
+            label="Selected Coreset",
+        )
+        axes[1].set_xlabel("Sample Rank")
+        axes[1].set_ylabel("Surprise Score")
+        axes[1].set_title("Sorted Scores with Coreset Selection")
+        axes[1].legend()
+
+        plt.tight_layout()
+        plt.savefig(output_path, dpi=150)
+        plt.close()
+
+        print(f"Saved visualization to {output_path}")
+
+    except ImportError:
+        print("matplotlib not installed, skipping visualization")
+
+
+if __name__ == "__main__":
+    # Test scoring with synthetic data
+    from dacs.dataset import SyntheticDataset, create_dataloader
+    from dacs.model import ProxyModel
+
+    print("Testing ActionScorer with synthetic data...")
+
+    # Create synthetic dataset and model
+    dataset = SyntheticDataset(num_samples=1000, action_dim=7)
+    model = ProxyModel(action_dim=7)
+
+    # Score dataset
+    scorer = ActionScorer(model, device="cpu", metric="action_error")
+
+    dataloader = create_dataloader(dataset, batch_size=32, shuffle=False)
+    indices, scores = scorer.score_dataset(dataloader)
+
+    print(f"\nScoring complete:")
+    print(f"  Total samples: {len(indices)}")
+    print(f"  Score mean: {scores.mean():.4f}")
+    print(f"  Score std: {scores.std():.4f}")
+
+    # Select coreset
+    selected = scorer.select_coreset(indices, scores, top_k_percent=30)
+    print(f"\nCoreset selected: {len(selected)} samples")
+
+    # Visualize
+    visualize_scores(scores, selected, "test_scores.png")

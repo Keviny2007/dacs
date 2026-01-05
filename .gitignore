@@ -1,0 +1,33 @@
+# Python
+*.py[cod]
+*$py.class
+__pycache__/
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+*.whl
+
+# Virtual environments
+.venv/
+
+# OS
+.DS_Store
+.DS_Store?
+._*
+
+# Checkpoints
+outputs/
+*.pt
+*.pth
+*.ckpt
+*.h5
+*.pkl
+*.pickle
+wandb/
+mlruns/
+logs/
+*.log
+
+*.pdf
