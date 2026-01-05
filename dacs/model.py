@@ -250,6 +250,31 @@ class ProxyModelDiscrete(nn.Module):
 
         return mean_entropy
 
+    def compute_loss(
+        self,
+        logits: torch.Tensor,
+        target_actions: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Compute cross-entropy loss per action dimension after discretizing targets.
+
+        Args:
+            logits: [B, action_dim, num_bins]
+            target_actions: continuous actions [B, action_dim] assumed in [-1, 1]
+
+        Returns:
+            Scalar loss (mean over batch and action dims)
+        """
+        # Map continuous targets in [-1, 1] to bin indices
+        bins = ((target_actions + 1) * 0.5 * (self.num_bins - 1)).round()
+        bins = bins.clamp(0, self.num_bins - 1).long()
+
+        logits_flat = logits.view(-1, self.num_bins)
+        targets_flat = bins.view(-1)
+
+        loss = F.cross_entropy(logits_flat, targets_flat)
+        return loss
+
 
 def create_proxy_model(
     config: Dict[str, Any],

@@ -300,6 +300,7 @@ def visualize_scores(
     scores: np.ndarray,
     selected_indices: np.ndarray,
     output_path: str = "score_distribution.png",
+    temporal_output_path: str | None = None,
 ):
     """
     Visualize the distribution of scores and the selection threshold.
@@ -307,16 +308,20 @@ def visualize_scores(
     Args:
         scores: All scores
         selected_indices: Indices of selected samples
-        output_path: Path to save the visualization
+        output_path: Path to save the histogram/sorted view
+        temporal_output_path: Optional separate path for scores-over-time plot
     """
     try:
         import matplotlib.pyplot as plt
+        from matplotlib.ticker import MaxNLocator
 
+        threshold = np.sort(scores)[-len(selected_indices)]
+
+        # Distribution and sorted plots (side-by-side)
         fig, axes = plt.subplots(1, 2, figsize=(12, 4))
 
         # Histogram of scores
         axes[0].hist(scores, bins=50, alpha=0.7, edgecolor="black")
-        threshold = np.sort(scores)[-len(selected_indices)]
         axes[0].axvline(threshold, color="red", linestyle="--", label=f"Threshold: {threshold:.4f}")
         axes[0].set_xlabel("Surprise Score")
         axes[0].set_ylabel("Count")
@@ -344,8 +349,33 @@ def visualize_scores(
         plt.tight_layout()
         plt.savefig(output_path, dpi=150)
         plt.close()
-
         print(f"Saved visualization to {output_path}")
+
+        # Optional separate temporal plot
+        if temporal_output_path:
+            fig2, ax2 = plt.subplots(1, 1, figsize=(12, 4))
+
+            frame_indices = np.arange(len(scores))
+            ax2.scatter(frame_indices, scores, alpha=0.3, s=2, color='blue', label='All samples')
+
+            selected_mask = scores >= threshold
+            ax2.scatter(frame_indices[selected_mask], scores[selected_mask],
+                       alpha=0.6, s=4, color='red', label='Selected (coreset)')
+
+            ax2.axhline(threshold, color="red", linestyle="--", linewidth=1, alpha=0.5)
+            ax2.set_xlabel("Frame Index")
+            ax2.set_ylabel("Surprise Score")
+            ax2.set_title("Scores Over Time")
+            ax2.legend()
+            ax2.grid(True, alpha=0.3)
+
+            # Limit x-axis ticks to keep the temporal view legible
+            ax2.xaxis.set_major_locator(MaxNLocator(nbins=8, integer=True, prune="both"))
+
+            plt.tight_layout()
+            plt.savefig(temporal_output_path, dpi=150)
+            plt.close()
+            print(f"Saved temporal visualization to {temporal_output_path}")
 
     except ImportError:
         print("matplotlib not installed, skipping visualization")

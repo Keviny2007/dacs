@@ -15,7 +15,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
 from tqdm import tqdm
 import numpy as np
 
-from dacs.model import ProxyModel
+from dacs.model import ProxyModel, ProxyModelDiscrete
 
 
 class ProxyTrainer:
@@ -215,10 +215,12 @@ class ProxyTrainer:
 
         # Forward pass
         self.optimizer.zero_grad()
-        predicted_actions = self.model(images)
-
-        # Compute loss
-        loss = self.model.compute_loss(predicted_actions, target_actions)
+        if isinstance(self.model, ProxyModelDiscrete):
+            logits, _ = self.model(images)
+            loss = self.model.compute_loss(logits, target_actions)
+        else:
+            predicted_actions = self.model(images)
+            loss = self.model.compute_loss(predicted_actions, target_actions)
 
         # Backward pass
         loss.backward()
@@ -247,8 +249,12 @@ class ProxyTrainer:
                 images = batch["image"].to(self.device)
                 target_actions = batch["action"].to(self.device)
 
-                predicted_actions = self.model(images)
-                loss = self.model.compute_loss(predicted_actions, target_actions)
+                if isinstance(self.model, ProxyModelDiscrete):
+                    logits, _ = self.model(images)
+                    loss = self.model.compute_loss(logits, target_actions)
+                else:
+                    predicted_actions = self.model(images)
+                    loss = self.model.compute_loss(predicted_actions, target_actions)
 
                 total_loss += loss.item()
                 num_batches += 1

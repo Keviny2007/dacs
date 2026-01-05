@@ -15,7 +15,7 @@ Usage:
     python scripts/run_phase1.py --synthetic --num-samples 5000
 
     # Custom settings
-    python scripts/run_phase1.py --top-k 20 --max-episodes 500
+    python scripts/run_phase1.py --top-k 20 --max-samples 500
 """
 
 import argparse
@@ -31,7 +31,7 @@ import yaml
 import torch
 
 from dacs.dataset import load_lerobot_dataset, SyntheticDataset, create_dataloader
-from dacs.model import ProxyModel
+from dacs.model import ProxyModel, ProxyModelDiscrete
 from dacs.trainer import ProxyTrainer
 from dacs.scorer import ActionScorer, score_and_select_coreset, visualize_scores
 
@@ -80,10 +80,10 @@ def main():
         help="Number of synthetic samples (only with --synthetic)",
     )
     parser.add_argument(
-        "--max-episodes",
+        "--max-samples",
         type=int,
         default=None,
-        help="Maximum number of episodes to load",
+        help="Maximum number of samples to load",
     )
     parser.add_argument(
         "--dataset",
@@ -95,6 +95,13 @@ def main():
         "--skip-training",
         action="store_true",
         help="Skip training, only run scoring (requires existing checkpoint)",
+    )
+    parser.add_argument(
+        "--metric",
+        type=str,
+        choices=["error", "entropy"],
+        default="error",
+        help="Scoring metric: 'error' (L2) or 'entropy' (requires discrete model)",
     )
     args = parser.parse_args()
 
@@ -117,6 +124,9 @@ def main():
     if "scoring" not in config:
         config["scoring"] = {}
     config["scoring"]["top_k_percent"] = args.top_k
+    # Map CLI metric to scorer config
+    metric_map = {"error": "action_error", "entropy": "action_entropy"}
+    config["scoring"]["metric"] = metric_map[args.metric]
 
     # Get device
     device = get_device(config)
@@ -147,13 +157,13 @@ def main():
             action_dim=config.get("model", {}).get("action_dim", 7),
         )
     else:
-        dataset_name = data_config.get("dataset_name", "aloha_static_coffee")
+        dataset_name = data_config.get("dataset_name", "aloha_sim_transfer_cube_scripted")
         print(f"Loading dataset: {dataset_name}")
 
         dataset = load_lerobot_dataset(
             dataset_name=dataset_name,
             image_size=data_config.get("image_size", 224),
-            max_samples=args.max_episodes,
+            max_samples=args.max_samples,
             normalize_actions=data_config.get("normalize_actions", True),
         )
 
@@ -166,9 +176,15 @@ def main():
     config["model"]["action_dim"] = action_dim
 
     # Create dataloaders
+    # Use smaller batch size if dataset is tiny
+    batch_size = data_config.get("batch_size", 64)
+    if len(dataset) < batch_size:
+        batch_size = max(1, len(dataset) // 2)
+        print(f"Warning: Dataset too small, reducing batch_size to {batch_size}")
+    
     train_loader = create_dataloader(
         dataset,
-        batch_size=data_config.get("batch_size", 64),
+        batch_size=batch_size,
         shuffle=True,
         num_workers=data_config.get("num_workers", 4),
         pin_memory=data_config.get("pin_memory", True),
@@ -187,11 +203,19 @@ def main():
         checkpoint = torch.load(checkpoint_path, map_location=device)
         model_config = config.get("model", {})
 
-        model = ProxyModel(
-            action_dim=model_config.get("action_dim", 7),
-            hidden_dim=model_config.get("hidden_dim", 512),
-            pretrained=False,
-        )
+        if args.metric == "entropy":
+            model = ProxyModelDiscrete(
+                action_dim=model_config.get("action_dim", 7),
+                num_bins=model_config.get("num_bins", 256),
+                hidden_dim=model_config.get("hidden_dim", 512),
+                pretrained=False,
+            )
+        else:
+            model = ProxyModel(
+                action_dim=model_config.get("action_dim", 7),
+                hidden_dim=model_config.get("hidden_dim", 512),
+                pretrained=False,
+            )
         model.load_state_dict(checkpoint["model_state_dict"])
         print(f"Loaded proxy model from {checkpoint_path}")
 
@@ -202,11 +226,19 @@ def main():
 
         # Create model
         model_config = config.get("model", {})
-        model = ProxyModel(
-            action_dim=action_dim,
-            hidden_dim=model_config.get("hidden_dim", 512),
-            pretrained=model_config.get("pretrained_backbone", True),
-        )
+        if args.metric == "entropy":
+            model = ProxyModelDiscrete(
+                action_dim=action_dim,
+                num_bins=model_config.get("num_bins", 256),
+                hidden_dim=model_config.get("hidden_dim", 512),
+                pretrained=model_config.get("pretrained_backbone", True),
+            )
+        else:
+            model = ProxyModel(
+                action_dim=action_dim,
+                hidden_dim=model_config.get("hidden_dim", 512),
+                pretrained=model_config.get("pretrained_backbone", True),
+            )
 
         num_params = sum(p.numel() for p in model.parameters())
         print(f"Proxy model: {num_params:,} parameters")
