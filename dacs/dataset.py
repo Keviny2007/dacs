@@ -303,6 +303,7 @@ def create_dataloader(
     shuffle: bool = True,
     num_workers: int = 4,
     pin_memory: bool = True,
+    drop_last: bool = True,
 ) -> DataLoader:
     """Create a DataLoader for training."""
     return DataLoader(
@@ -311,7 +312,7 @@ def create_dataloader(
         shuffle=shuffle,
         num_workers=num_workers,
         pin_memory=pin_memory,
-        drop_last=True,
+        drop_last=drop_last,
     )
 
 

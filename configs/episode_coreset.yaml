@@ -1,0 +1,118 @@
+# Episode Coreset Selection Configuration
+# Configuration for CLIP-based episode-level coreset selection pipeline
+
+# Dataset settings
+data:
+  # Dataset name or path
+  # For LeRobot datasets: use short name like "aloha_static_coffee"
+  # For local datasets: use full path like "/path/to/libero/dataset"
+  dataset_name: "aloha_static_coffee"  # TODO: Update with actual Libero dataset path
+
+  # Image size (should match dataset preprocessing)
+  image_size: 224
+
+  # Maximum number of samples to process (null = all samples, ~273k for Libero)
+  max_samples: null
+
+# CLIP encoding settings
+clip:
+  # CLIP model variant
+  model_name: "ViT-B/32"
+
+  # Batch size for encoding
+  # Increase for faster processing if GPU memory allows
+  batch_size: 128
+
+  # Use mixed precision (fp16) for faster inference
+  # Recommended for CUDA; disable for CPU/MPS
+  use_fp16: true
+
+  # Output embedding dimension (512 for ViT-B/32)
+  embedding_dim: 512
+
+# Episode aggregation settings
+episode:
+  # Aggregation method for combining frame embeddings within an episode
+  # Options:
+  #   - "mean": Average of all frame embeddings (recommended)
+  #   - "max": Element-wise maximum across frames
+  #   - "first": Use only the first frame of each episode
+  aggregation: "mean"
+
+# Coreset selection settings
+coreset:
+  # Coreset selection algorithm
+  # Options:
+  #   - "k_center_greedy": Farthest Point Sampling for diversity (recommended)
+  #   - "random": Random sampling baseline for comparison
+  algorithm: "k_center_greedy"
+
+  # Percentage of episodes to select (0-100)
+  # 30% is recommended for balancing data reduction and performance
+  percentage: 30.0
+
+  # Distance metric for coreset selection
+  # Options:
+  #   - "euclidean": L2 distance (recommended for CLIP embeddings)
+  #   - "cosine": Cosine distance (1 - cosine_similarity)
+  metric: "euclidean"
+
+  # Random seed for reproducibility
+  seed: 42
+
+# Output settings
+output:
+  # Base output directory for all results
+  base_dir: "outputs/libero_episode_coreset"
+
+  # Phase 1 output: CLIP embeddings
+  embeddings_dir: "outputs/libero_episode_coreset/clip_embeddings"
+
+  # Phase 2-3 output: Selected coreset
+  coreset_dir: "outputs/libero_episode_coreset/selected"
+
+  # Phase 4 output: Visualizations
+  viz_dir: "outputs/libero_episode_coreset/visualizations"
+
+# Hardware settings
+# Device for computation
+# Options: "cuda", "mps" (Apple Silicon), "cpu"
+device: "cuda"
+
+# Number of dataloader workers for parallel data loading
+num_workers: 4
+
+# ============================================================================
+# Usage Instructions
+# ============================================================================
+#
+# Phase 1: Extract CLIP embeddings from all frames
+# --------------------------------------------------
+# python scripts/extract_clip_embeddings.py \
+#     --dataset /path/to/libero/dataset \
+#     --output-dir outputs/libero_episode_coreset/clip_embeddings \
+#     --batch-size 128 \
+#     --use-fp16 \
+#     --device cuda
+#
+# Phase 2-3: Aggregate episodes and select coreset
+# --------------------------------------------------
+# python scripts/select_episode_coreset.py \
+#     --embeddings-dir outputs/libero_episode_coreset/clip_embeddings \
+#     --output-dir outputs/libero_episode_coreset/selected \
+#     --algorithm k_center_greedy \
+#     --percentage 30.0 \
+#     --aggregation mean \
+#     --metric euclidean \
+#     --seed 42
+#
+# Phase 4: Generate visualizations
+# --------------------------------------------------
+# python scripts/visualize_episode_coreset.py \
+#     --coreset-dir outputs/libero_episode_coreset/selected \
+#     --embeddings-dir outputs/libero_episode_coreset/clip_embeddings \
+#     --dataset /path/to/libero/dataset \
+#     --output-dir outputs/libero_episode_coreset/visualizations \
+#     --max-samples-viz 10
+#
+# ============================================================================
