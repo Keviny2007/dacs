@@ -13,3 +13,14 @@ PyYAML>=6.0
 lerobot>=0.4.0
 # Or install latest from GitHub:
 # pip install git+https://github.com/huggingface/lerobot.git
+
+# CLIP-based episode coreset selection dependencies
+ftfy>=6.1.0          # CLIP text processing
+regex>=2023.0.0      # CLIP text processing
+h5py>=3.8.0          # HDF5 storage for embeddings
+scikit-learn>=1.3.0  # t-SNE, PCA visualizations
+seaborn>=0.12.0      # Enhanced visualizations
+
+# OpenAI CLIP (must install from GitHub)
+# Install with: pip install git+https://github.com/openai/CLIP.git
+# clip @ git+https://github.com/openai/CLIP.git
