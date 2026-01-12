@@ -213,6 +213,102 @@ class CoresetDataset(Dataset):
         return self.base_dataset[base_idx]
 
 
+class WeightedDataset(Dataset):
+    """
+    A dataset that wraps another dataset and adds sample weights based on
+    difficulty scores. Hard samples get higher weights during training.
+
+    This allows training on ALL data while focusing more on hard samples,
+    rather than discarding easy samples entirely.
+    """
+
+    def __init__(
+        self,
+        base_dataset: Dataset,
+        scores: np.ndarray,
+        weighting_strategy: str = "power",
+        power: float = 2.0,
+        temperature: float = 1.0,
+    ):
+        """
+        Args:
+            base_dataset: The original full dataset
+            scores: Difficulty scores for each sample (higher = harder)
+            weighting_strategy: How to convert scores to weights
+                - "power": weight = score^power (emphasizes high scores)
+                - "softmax": weight = softmax(score/temperature)
+                - "rank": weight based on rank (top samples get highest weight)
+                - "linear": weight = score (direct proportional)
+            power: Exponent for power strategy (higher = more emphasis on hard samples)
+            temperature: Temperature for softmax (lower = more emphasis on hard samples)
+        """
+        self.base_dataset = base_dataset
+        self.scores = scores
+        self.weighting_strategy = weighting_strategy
+
+        # Compute weights from scores
+        self.weights = self._compute_weights(scores, weighting_strategy, power, temperature)
+
+    def _compute_weights(
+        self,
+        scores: np.ndarray,
+        strategy: str,
+        power: float,
+        temperature: float,
+    ) -> np.ndarray:
+        """Convert difficulty scores to sample weights."""
+
+        if strategy == "power":
+            # Normalize scores to [0, 1] then raise to power
+            scores_norm = (scores - scores.min()) / (scores.max() - scores.min() + 1e-8)
+            weights = np.power(scores_norm, power)
+
+        elif strategy == "softmax":
+            # Softmax over scores (higher temperature = more uniform)
+            scores_scaled = scores / temperature
+            exp_scores = np.exp(scores_scaled - scores_scaled.max())  # numerical stability
+            weights = exp_scores / exp_scores.sum()
+            weights = weights * len(weights)  # scale to mean=1
+
+        elif strategy == "rank":
+            # Weight based on rank (highest score = highest weight)
+            ranks = np.argsort(np.argsort(scores))  # ranks from 0 to N-1
+            weights = ranks / ranks.max()
+
+        elif strategy == "linear":
+            # Direct proportional to score
+            weights = scores / scores.mean()
+
+        else:
+            raise ValueError(f"Unknown weighting strategy: {strategy}")
+
+        # Ensure weights are positive and normalize to mean=1
+        weights = np.maximum(weights, 1e-8)
+        weights = weights / weights.mean()
+
+        return weights
+
+    def __len__(self) -> int:
+        return len(self.base_dataset)
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        sample = self.base_dataset[idx]
+        # Add weight to the sample
+        sample["weight"] = torch.tensor(self.weights[idx], dtype=torch.float32)
+        return sample
+
+    def get_statistics(self) -> Dict[str, float]:
+        """Get statistics about the weighting."""
+        return {
+            "weight_mean": float(self.weights.mean()),
+            "weight_std": float(self.weights.std()),
+            "weight_min": float(self.weights.min()),
+            "weight_max": float(self.weights.max()),
+            "weight_median": float(np.median(self.weights)),
+            "effective_dataset_size": float(len(self.weights) / (1 + np.var(self.weights))),  # Kish's effective sample size approximation
+        }
+
+
 def score_and_select_coreset(
     model: ProxyModel,
     dataset: Dataset,
@@ -294,6 +390,46 @@ def score_and_select_coreset(
     print(f"  Range: [{stats['score_min']:.4f}, {stats['score_max']:.4f}]")
 
     return indices, scores, selected_indices
+
+
+def create_weighted_dataset(
+    dataset: Dataset,
+    scores: np.ndarray,
+    weighting_strategy: str = "power",
+    power: float = 2.0,
+    temperature: float = 1.0,
+) -> WeightedDataset:
+    """
+    Create a weighted dataset from difficulty scores.
+
+    Args:
+        dataset: Base dataset
+        scores: Difficulty scores for each sample (higher = harder)
+        weighting_strategy: How to convert scores to weights
+        power: Exponent for power strategy
+        temperature: Temperature for softmax strategy
+
+    Returns:
+        WeightedDataset with sample weights
+    """
+    weighted_dataset = WeightedDataset(
+        base_dataset=dataset,
+        scores=scores,
+        weighting_strategy=weighting_strategy,
+        power=power,
+        temperature=temperature,
+    )
+
+    stats = weighted_dataset.get_statistics()
+    print(f"\nWeighted dataset created using '{weighting_strategy}' strategy:")
+    print(f"  Total samples: {len(weighted_dataset)}")
+    print(f"  Weight range: [{stats['weight_min']:.4f}, {stats['weight_max']:.4f}]")
+    print(f"  Weight mean: {stats['weight_mean']:.4f}")
+    print(f"  Weight median: {stats['weight_median']:.4f}")
+    print(f"  Effective dataset size: {stats['effective_dataset_size']:.0f} samples")
+    print(f"  (Effective size shows how much the weighting concentrates on hard samples)")
+
+    return weighted_dataset
 
 
 def visualize_scores(
