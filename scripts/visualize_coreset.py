@@ -76,13 +76,14 @@ def main():
     coreset_positions = np.where(coreset_mask)[0]
     coreset_sample_indices = indices[coreset_positions]
     coreset_sample_scores = scores[coreset_positions]
-    
-    # Sort by score descending and take top-k
-    top_coreset_order = np.argsort(coreset_sample_scores)[-args.num_samples:][::-1]
-    top_coreset_indices = coreset_sample_indices[top_coreset_order]
-    top_coreset_scores = coreset_sample_scores[top_coreset_order]
-    
-    print(f"\nTop {args.num_samples} samples IN coreset (hardest):")
+
+    # Randomly sample from coreset
+    num_to_sample = min(args.num_samples, len(coreset_sample_indices))
+    random_coreset_order = np.random.choice(len(coreset_sample_indices), size=num_to_sample, replace=False)
+    top_coreset_indices = coreset_sample_indices[random_coreset_order]
+    top_coreset_scores = coreset_sample_scores[random_coreset_order]
+
+    print(f"\nRandom {num_to_sample} samples IN coreset:")
     for i, (idx, score) in enumerate(zip(top_coreset_indices, top_coreset_scores)):
         print(f"{i+1}. Index: {idx}, Score: {score:.4f}")
     
@@ -91,13 +92,14 @@ def main():
     excluded_positions = np.where(excluded_mask)[0]
     excluded_sample_indices = indices[excluded_positions]
     excluded_sample_scores = scores[excluded_positions]
-    
-    # Sort by score ascending and take bottom-k
-    bottom_excluded_order = np.argsort(excluded_sample_scores)[:args.num_samples]
-    bottom_excluded_indices = excluded_sample_indices[bottom_excluded_order]
-    bottom_excluded_scores = excluded_sample_scores[bottom_excluded_order]
-    
-    print(f"\nBottom {args.num_samples} samples EXCLUDED from coreset (easiest):")
+
+    # Randomly sample from excluded
+    num_excluded_to_sample = min(args.num_samples, len(excluded_sample_indices))
+    random_excluded_order = np.random.choice(len(excluded_sample_indices), size=num_excluded_to_sample, replace=False)
+    bottom_excluded_indices = excluded_sample_indices[random_excluded_order]
+    bottom_excluded_scores = excluded_sample_scores[random_excluded_order]
+
+    print(f"\nRandom {num_excluded_to_sample} samples EXCLUDED from coreset:")
     for i, (idx, score) in enumerate(zip(bottom_excluded_indices, bottom_excluded_scores)):
         print(f"{i+1}. Index: {idx}, Score: {score:.4f}")
     
@@ -146,7 +148,7 @@ def main():
         )
         axes[i].add_patch(rect)
     
-    plt.suptitle(f"Samples IN Coreset (Hard - High Prediction Error)", fontsize=14)
+    plt.suptitle(f"Random Samples IN Coreset (Hard - High Prediction Error)", fontsize=14)
     plt.tight_layout()
     
     output_path = output_dir / "coreset_samples.png"
@@ -188,7 +190,7 @@ def main():
         )
         axes2[i].add_patch(rect)
     
-    plt.suptitle(f"Samples EXCLUDED from Coreset (Easy - Low Prediction Error)", fontsize=14)
+    plt.suptitle(f"Random Samples EXCLUDED from Coreset (Easy - Low Prediction Error)", fontsize=14)
     plt.tight_layout()
     
     output_path2 = output_dir / "excluded_samples.png"

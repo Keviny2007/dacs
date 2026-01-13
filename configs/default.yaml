@@ -3,10 +3,10 @@
 
 # Model settings
 model:
-  name: "resnet18_proxy"
-  visual_encoder: "resnet18"
+  name: "dinov2_proxy"
+  visual_encoder: "dinov2_vitb14"
   pretrained_backbone: true
-  hidden_dim: 512
+  hidden_dim: 768  # Match DinoV2-base output dimension
   action_dim: 7  # 6 DoF + gripper for typical robot arms
 
 # Dataset settings
@@ -23,7 +23,7 @@ data:
 
 # Training settings
 training:
-  epochs: 1  # Phase 1: Only 1 epoch for proxy model
+  epochs: 5  # Phase 1: Only 1 epoch for proxy model
   learning_rate: 1.0e-4
   weight_decay: 1.0e-5
   optimizer: "adamw"
@@ -46,4 +46,4 @@ logging:
   save_interval: 1000
 
 # Hardware
-device: "cuda"  # or "mps" for Apple Silicon, "cpu" for CPU
+device: "mps"  # or "mps" for Apple Silicon, "cpu" for CPU

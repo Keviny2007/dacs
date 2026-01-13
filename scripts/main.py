@@ -207,13 +207,13 @@ def main():
             model = ProxyModelDiscrete(
                 action_dim=model_config.get("action_dim", 7),
                 num_bins=model_config.get("num_bins", 256),
-                hidden_dim=model_config.get("hidden_dim", 512),
+                hidden_dim=model_config.get("hidden_dim", 768),
                 pretrained=False,
             )
         else:
             model = ProxyModel(
                 action_dim=model_config.get("action_dim", 7),
-                hidden_dim=model_config.get("hidden_dim", 512),
+                hidden_dim=model_config.get("hidden_dim", 768),
                 pretrained=False,
             )
         model.load_state_dict(checkpoint["model_state_dict"])
@@ -230,13 +230,13 @@ def main():
             model = ProxyModelDiscrete(
                 action_dim=action_dim,
                 num_bins=model_config.get("num_bins", 256),
-                hidden_dim=model_config.get("hidden_dim", 512),
+                hidden_dim=model_config.get("hidden_dim", 768),
                 pretrained=model_config.get("pretrained_backbone", True),
             )
         else:
             model = ProxyModel(
                 action_dim=action_dim,
-                hidden_dim=model_config.get("hidden_dim", 512),
+                hidden_dim=model_config.get("hidden_dim", 768),
                 pretrained=model_config.get("pretrained_backbone", True),
             )
 
