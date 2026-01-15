@@ -1,7 +1,7 @@
 """
 Proxy Model for DACS Phase 1.
 
-A lightweight model (ResNet-18 backbone) trained to predict robot actions
+A lightweight model (ResNet-50 backbone) trained to predict robot actions
 from visual observations. This "scout" model is used to score the difficulty
 of training samples based on action prediction error.
 """
@@ -18,7 +18,7 @@ class ProxyModel(nn.Module):
     Proxy model for scoring training samples.
 
     Architecture:
-        - Visual encoder: ResNet-18 (pretrained on ImageNet)
+        - Visual encoder: ResNet-50 (pretrained on ImageNet)
         - Action head: 2-layer MLP
         - Output: Predicted continuous action
 
@@ -45,13 +45,13 @@ class ProxyModel(nn.Module):
         self.action_dim = action_dim
         self.hidden_dim = hidden_dim
 
-        # Visual encoder: ResNet-18
-        weights = models.ResNet18_Weights.DEFAULT if pretrained else None
-        resnet = models.resnet18(weights=weights)
+        # Visual encoder: ResNet-50
+        weights = models.ResNet50_Weights.DEFAULT if pretrained else None
+        resnet = models.resnet50(weights=weights)
 
         # Remove the final classification layer
         self.encoder = nn.Sequential(*list(resnet.children())[:-1])
-        self.encoder_dim = 512  # ResNet-18 output dimension
+        self.encoder_dim = 2048  # ResNet-50 output dimension
 
         # Action prediction head (2-layer MLP)
         self.action_head = nn.Sequential(
@@ -178,11 +178,11 @@ class ProxyModelDiscrete(nn.Module):
         self.num_bins = num_bins
         self.hidden_dim = hidden_dim
 
-        # Visual encoder: ResNet-18
-        weights = models.ResNet18_Weights.DEFAULT if pretrained else None
-        resnet = models.resnet18(weights=weights)
+        # Visual encoder: ResNet-50
+        weights = models.ResNet50_Weights.DEFAULT if pretrained else None
+        resnet = models.resnet50(weights=weights)
         self.encoder = nn.Sequential(*list(resnet.children())[:-1])
-        self.encoder_dim = 512
+        self.encoder_dim = 2048
 
         # Action prediction heads (one per action dimension)
         self.action_heads = nn.ModuleList([

@@ -22,7 +22,7 @@ class ProxyTrainer:
     """
     Trainer for the DACS proxy model.
 
-    Trains the ResNet-18 behavioral cloning model on robot trajectories
+    Trains the ResNet-50 behavioral cloning model on robot trajectories
     for 1 epoch to create the "scout" model for scoring samples.
     """
 

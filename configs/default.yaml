@@ -3,8 +3,8 @@
 
 # Model settings
 model:
-  name: "resnet18_proxy"
-  visual_encoder: "resnet18"
+  name: "resnet50_proxy"
+  visual_encoder: "resnet50"
   pretrained_backbone: true
   hidden_dim: 512
   action_dim: 7  # 6 DoF + gripper for typical robot arms
