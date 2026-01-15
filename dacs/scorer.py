@@ -24,9 +24,10 @@ class ActionScorer:
     After the proxy model is trained, this class runs inference over the
     entire dataset and computes a "surprise score" for each sample.
 
-    Two scoring metrics are supported:
+    Supported scoring metrics:
     1. Action Error (L2): How much the proxy's prediction differs from ground truth
     2. Action Entropy: How uncertain the proxy is about the action (discrete model only)
+    3. Temporal Surprise: Action change + visual reconstruction error
     """
 
     def __init__(
@@ -34,16 +35,19 @@ class ActionScorer:
         model: ProxyModel,
         device: str = "cuda",
         metric: str = "action_error",
+        lambda_recon: float = 1.0,
     ):
         """
         Args:
             model: Trained proxy model
             device: Device to run scoring on
-            metric: Scoring metric ("action_error" or "action_entropy")
+            metric: Scoring metric ("action_error", "action_entropy", or "temporal_surprise")
+            lambda_recon: Weight for reconstruction error in temporal_surprise metric
         """
         self.model = model
         self.device = device
         self.metric = metric
+        self.lambda_recon = lambda_recon
 
         self.model.eval()
         self.model.to(device)
@@ -86,6 +90,19 @@ class ActionScorer:
                         raise ValueError(
                             "action_entropy metric requires ProxyModelDiscrete"
                         )
+                elif self.metric == "temporal_surprise":
+                    # Need temporal context
+                    if "prev_image" not in batch or "next_image" not in batch:
+                        raise ValueError(
+                            "temporal_surprise metric requires dataset with temporal context. "
+                            "Set return_temporal=True in dataset."
+                        )
+                    prev_images = batch["prev_image"].to(self.device)
+                    next_images = batch["next_image"].to(self.device)
+                    prev_actions = batch["prev_action"].to(self.device)
+                    scores = self._compute_temporal_surprise(
+                        images, target_actions, prev_images, next_images, prev_actions
+                    )
                 else:
                     raise ValueError(f"Unknown metric: {self.metric}")
 
@@ -103,6 +120,44 @@ class ActionScorer:
         predicted_actions = self.model(images)
         error = torch.norm(predicted_actions - target_actions, p=2, dim=1)
         return error
+
+    def _compute_temporal_surprise(
+        self,
+        images: torch.Tensor,
+        actions: torch.Tensor,
+        prev_images: torch.Tensor,
+        next_images: torch.Tensor,
+        prev_actions: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Compute temporal surprise score.
+
+        S(x_t) = ||a_t - a_{t-1}|| + λ * ||x_t - Interp(x_{t-1}, x_{t+1})||
+
+        Args:
+            images: Current observations [B, C, H, W]
+            actions: Current actions [B, action_dim]
+            prev_images: Previous observations [B, C, H, W]
+            next_images: Next observations [B, C, H, W]
+            prev_actions: Previous actions [B, action_dim]
+
+        Returns:
+            Surprise scores [B]
+        """
+        # 1. Action change: ||a_t - a_{t-1}||
+        action_change = torch.norm(actions - prev_actions, p=2, dim=1)
+
+        # 2. Reconstruction error: ||x_t - Interp(x_{t-1}, x_{t+1})||
+        # Simple linear interpolation in pixel space
+        interpolated = 0.5 * (prev_images + next_images)
+        reconstruction_error = torch.norm(
+            (images - interpolated).flatten(1), p=2, dim=1
+        )
+
+        # Combined score
+        surprise_score = action_change + self.lambda_recon * reconstruction_error
+
+        return surprise_score
 
     def select_coreset(
         self,
@@ -332,9 +387,10 @@ def score_and_select_coreset(
     scoring_config = config.get("scoring", {})
     metric = scoring_config.get("metric", "action_error")
     top_k = scoring_config.get("top_k_percent", 30)
+    lambda_recon = scoring_config.get("lambda_recon", 1.0)
 
     # Create scorer
-    scorer = ActionScorer(model, device=device, metric=metric)
+    scorer = ActionScorer(model, device=device, metric=metric, lambda_recon=lambda_recon)
 
     # Create dataloader for scoring (no shuffle, to preserve indices)
     dataloader = DataLoader(

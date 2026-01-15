@@ -71,6 +71,7 @@ class LeRobotDatasetWrapper(Dataset):
         image_size: int = 224,
         max_samples: Optional[int] = None,
         normalize_actions: bool = True,
+        return_temporal: bool = False,
     ):
         """
         Args:
@@ -79,6 +80,7 @@ class LeRobotDatasetWrapper(Dataset):
             image_size: Size to resize images to
             max_samples: Maximum number of samples to use (None for all)
             normalize_actions: Whether to normalize actions
+            return_temporal: Whether to return temporal context (prev/next frames)
         """
         try:
             from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -95,6 +97,7 @@ class LeRobotDatasetWrapper(Dataset):
         self.repo_id = repo_id
         self.image_size = image_size
         self.normalize_actions = normalize_actions
+        self.return_temporal = return_temporal
 
         # Determine actual length
         self.total_samples = len(self.lerobot_dataset)
@@ -204,11 +207,50 @@ class LeRobotDatasetWrapper(Dataset):
             action = (action - torch.from_numpy(self.action_mean).float()) / \
                      torch.from_numpy(self.action_std).float()
 
-        return {
+        result = {
             "image": image,
             "action": action,
             "index": torch.tensor(idx),
         }
+
+        # Add temporal context if requested
+        if self.return_temporal:
+            # Get previous frame (handle boundary)
+            prev_idx = max(0, idx - 1)
+            prev_sample = self.lerobot_dataset[prev_idx]
+            prev_image = prev_sample[self.image_key]
+            if prev_image.dim() == 4:
+                prev_image = prev_image[0]
+            if prev_image.dtype == torch.uint8:
+                prev_image = prev_image.float() / 255.0
+            elif prev_image.max() > 1.0:
+                prev_image = prev_image / 255.0
+            prev_image = self.transform(prev_image)
+
+            prev_action = prev_sample["action"]
+            if prev_action.dim() > 1:
+                prev_action = prev_action[0]
+            if self.normalize_actions and self.action_mean is not None:
+                prev_action = (prev_action - torch.from_numpy(self.action_mean).float()) / \
+                             torch.from_numpy(self.action_std).float()
+
+            # Get next frame (handle boundary)
+            next_idx = min(self.num_samples - 1, idx + 1)
+            next_sample = self.lerobot_dataset[next_idx]
+            next_image = next_sample[self.image_key]
+            if next_image.dim() == 4:
+                next_image = next_image[0]
+            if next_image.dtype == torch.uint8:
+                next_image = next_image.float() / 255.0
+            elif next_image.max() > 1.0:
+                next_image = next_image / 255.0
+            next_image = self.transform(next_image)
+
+            result["prev_image"] = prev_image
+            result["next_image"] = next_image
+            result["prev_action"] = prev_action
+
+        return result
 
     def get_action_dim(self) -> int:
         """Return the dimensionality of the action space."""
@@ -222,6 +264,7 @@ def load_lerobot_dataset(
     image_size: int = 224,
     max_samples: Optional[int] = None,
     normalize_actions: bool = True,
+    return_temporal: bool = False,
 ) -> LeRobotDatasetWrapper:
     """
     Load a dataset using LeRobot.
@@ -231,6 +274,7 @@ def load_lerobot_dataset(
         image_size: Size to resize images to
         max_samples: Maximum samples to load
         normalize_actions: Whether to normalize actions
+        return_temporal: Whether to return temporal context (prev/next frames)
 
     Returns:
         LeRobotDatasetWrapper instance
@@ -246,6 +290,7 @@ def load_lerobot_dataset(
         image_size=image_size,
         max_samples=max_samples,
         normalize_actions=normalize_actions,
+        return_temporal=return_temporal,
     )
 
 

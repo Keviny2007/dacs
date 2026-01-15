@@ -1,7 +1,7 @@
 """
 Proxy Model for DACS Phase 1.
 
-A lightweight model (DinoV2 backbone) trained to predict robot actions
+A lightweight model (ResNet-18 backbone) trained to predict robot actions
 from visual observations. This "scout" model is used to score the difficulty
 of training samples based on action prediction error.
 """
@@ -10,70 +10,7 @@ from typing import Optional, Dict, Any, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-
-class SpatialSoftmax(nn.Module):
-    """
-    Spatial Softmax layer for converting spatial feature maps to coordinates.
-
-    Commonly used in visuomotor policies to extract "where" information from
-    visual features. Each feature channel produces an (x, y) coordinate via
-    softmax-weighted average of spatial locations.
-
-    Reference: Levine et al. "End-to-End Training of Deep Visuomotor Policies"
-    """
-
-    def __init__(self, height: int, width: int, channel: int):
-        """
-        Args:
-            height: Spatial height of input feature map
-            width: Spatial width of input feature map
-            channel: Number of feature channels
-        """
-        super().__init__()
-        self.height = height
-        self.width = width
-        self.channel = channel
-
-        # Create coordinate grid [0, 1] normalized
-        pos_x, pos_y = torch.meshgrid(
-            torch.linspace(0, 1, width),
-            torch.linspace(0, 1, height),
-            indexing='xy'
-        )
-        # Register as buffer (not a parameter, but part of state_dict)
-        self.register_buffer('pos_x', pos_x.reshape(height * width))
-        self.register_buffer('pos_y', pos_y.reshape(height * width))
-
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
-        """
-        Apply spatial softmax.
-
-        Args:
-            features: Input features [B, C, H, W]
-
-        Returns:
-            Coordinates [B, C*2] where each channel produces (x, y)
-        """
-        B, C, H, W = features.shape
-        assert C == self.channel and H == self.height and W == self.width
-
-        # Flatten spatial dimensions: [B, C, H*W]
-        features_flat = features.view(B, C, H * W)
-
-        # Apply softmax over spatial dimension: [B, C, H*W]
-        softmax_attention = F.softmax(features_flat, dim=2)
-
-        # Compute expected x and y coordinates
-        # Expected x: [B, C]
-        expected_x = torch.sum(self.pos_x * softmax_attention, dim=2)
-        # Expected y: [B, C]
-        expected_y = torch.sum(self.pos_y * softmax_attention, dim=2)
-
-        # Concatenate coordinates: [B, C*2]
-        coords = torch.cat([expected_x, expected_y], dim=1)
-
-        return coords
+import torchvision.models as models
 
 
 class ProxyModel(nn.Module):
@@ -81,8 +18,7 @@ class ProxyModel(nn.Module):
     Proxy model for scoring training samples.
 
     Architecture:
-        - Visual encoder: DinoV2-base (pretrained)
-        - Spatial Softmax: Extract spatial coordinates from patch tokens
+        - Visual encoder: ResNet-18 (pretrained on ImageNet)
         - Action head: 2-layer MLP
         - Output: Predicted continuous action
 
@@ -93,64 +29,33 @@ class ProxyModel(nn.Module):
     def __init__(
         self,
         action_dim: int = 7,
-        hidden_dim: int = 768,
+        hidden_dim: int = 512,
         pretrained: bool = True,
         dropout: float = 0.1,
-        image_size: int = 224,
     ):
         """
         Args:
             action_dim: Dimensionality of the action space
-            hidden_dim: Hidden dimension for the MLP head (default 768 to match DinoV2-base)
-            pretrained: Whether to use pretrained DinoV2 weights
+            hidden_dim: Hidden dimension for the MLP head
+            pretrained: Whether to use ImageNet-pretrained weights
             dropout: Dropout probability
-            image_size: Input image size (default 224)
         """
         super().__init__()
 
         self.action_dim = action_dim
         self.hidden_dim = hidden_dim
-        self.image_size = image_size
 
-        # Visual encoder: DinoV2-base
-        try:
-            from transformers import AutoModel
-            if pretrained:
-                self.encoder = AutoModel.from_pretrained('facebook/dinov2-base')
-                # Freeze the encoder during initial training (optional - can be unfrozen later)
-                for param in self.encoder.parameters():
-                    param.requires_grad = False
-            else:
-                # Load without pretrained weights
-                from transformers import Dinov2Config
-                config = Dinov2Config()
-                self.encoder = AutoModel.from_config(config)
-        except ImportError:
-            # Fallback to torch.hub if transformers not available
-            if pretrained:
-                self.encoder = torch.hub.load('facebookresearch/dinov2', 'dinov2_vitb14')
-                for param in self.encoder.parameters():
-                    param.requires_grad = False
-            else:
-                self.encoder = torch.hub.load('facebookresearch/dinov2', 'dinov2_vitb14', pretrained=False)
+        # Visual encoder: ResNet-18
+        weights = models.ResNet18_Weights.DEFAULT if pretrained else None
+        resnet = models.resnet18(weights=weights)
 
-        self.encoder_dim = 768  # DinoV2-base output dimension
-        self.patch_size = 14    # DinoV2 patch size
-        self.num_patches = image_size // self.patch_size  # 224 // 14 = 16
-
-        # Spatial Softmax to extract coordinates from patch tokens
-        self.spatial_softmax = SpatialSoftmax(
-            height=self.num_patches,
-            width=self.num_patches,
-            channel=self.encoder_dim
-        )
-
-        # Spatial softmax outputs (x, y) for each of 768 channels = 1536 features
-        spatial_features_dim = self.encoder_dim * 2
+        # Remove the final classification layer
+        self.encoder = nn.Sequential(*list(resnet.children())[:-1])
+        self.encoder_dim = 512  # ResNet-18 output dimension
 
         # Action prediction head (2-layer MLP)
         self.action_head = nn.Sequential(
-            nn.Linear(spatial_features_dim, hidden_dim),
+            nn.Linear(self.encoder_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.ReLU(inplace=True),
             nn.Dropout(dropout),
@@ -182,33 +87,12 @@ class ProxyModel(nn.Module):
         Returns:
             Predicted actions [B, action_dim]
         """
-        # Encode images with DinoV2 - returns patch tokens
-        # DinoV2 outputs: [B, num_patches^2 + 1, encoder_dim]
-        # First token is CLS, rest are spatial patches
-
-        # Handle both transformers and torch.hub APIs
-        if hasattr(self.encoder, 'forward_features'):
-            # torch.hub API
-            features = self.encoder.forward_features(images)  # [B, 257, 768]
-        else:
-            # transformers API
-            outputs = self.encoder(images)
-            features = outputs.last_hidden_state  # [B, 257, 768]
-
-        # Extract patch tokens (exclude CLS token at index 0)
-        patch_tokens = features[:, 1:, :]  # [B, 256, 768]
-
-        # Reshape to spatial grid: [B, 768, 16, 16]
-        B = patch_tokens.shape[0]
-        patch_tokens = patch_tokens.transpose(1, 2).reshape(
-            B, self.encoder_dim, self.num_patches, self.num_patches
-        )
-
-        # Apply spatial softmax to get coordinates
-        spatial_features = self.spatial_softmax(patch_tokens)  # [B, 1536]
+        # Encode images
+        features = self.encoder(images)  # [B, encoder_dim, 1, 1]
+        features = features.flatten(1)   # [B, encoder_dim]
 
         # Predict actions
-        actions = self.action_head(spatial_features)  # [B, action_dim]
+        actions = self.action_head(features)  # [B, action_dim]
 
         return actions
 
@@ -220,22 +104,10 @@ class ProxyModel(nn.Module):
             images: Batch of images [B, C, H, W]
 
         Returns:
-            Spatial features [B, encoder_dim * 2]
+            Visual features [B, encoder_dim]
         """
-        # Handle both transformers and torch.hub APIs
-        if hasattr(self.encoder, 'forward_features'):
-            features = self.encoder.forward_features(images)
-        else:
-            outputs = self.encoder(images)
-            features = outputs.last_hidden_state
-
-        patch_tokens = features[:, 1:, :]
-        B = patch_tokens.shape[0]
-        patch_tokens = patch_tokens.transpose(1, 2).reshape(
-            B, self.encoder_dim, self.num_patches, self.num_patches
-        )
-        spatial_features = self.spatial_softmax(patch_tokens)
-        return spatial_features
+        features = self.encoder(images)
+        return features.flatten(1)
 
     def compute_loss(
         self,
@@ -288,66 +160,34 @@ class ProxyModelDiscrete(nn.Module):
         self,
         action_dim: int = 7,
         num_bins: int = 256,
-        hidden_dim: int = 768,
+        hidden_dim: int = 512,
         pretrained: bool = True,
         dropout: float = 0.1,
-        image_size: int = 224,
     ):
         """
         Args:
             action_dim: Dimensionality of the action space
             num_bins: Number of discrete bins per action dimension
-            hidden_dim: Hidden dimension for the MLP head (default 768 to match DinoV2-base)
-            pretrained: Whether to use pretrained DinoV2 weights
+            hidden_dim: Hidden dimension for the MLP head
+            pretrained: Whether to use ImageNet-pretrained weights
             dropout: Dropout probability
-            image_size: Input image size (default 224)
         """
         super().__init__()
 
         self.action_dim = action_dim
         self.num_bins = num_bins
         self.hidden_dim = hidden_dim
-        self.image_size = image_size
 
-        # Visual encoder: DinoV2-base
-        try:
-            from transformers import AutoModel
-            if pretrained:
-                self.encoder = AutoModel.from_pretrained('facebook/dinov2-base')
-                # Freeze the encoder during initial training
-                for param in self.encoder.parameters():
-                    param.requires_grad = False
-            else:
-                from transformers import Dinov2Config
-                config = Dinov2Config()
-                self.encoder = AutoModel.from_config(config)
-        except ImportError:
-            # Fallback to torch.hub if transformers not available
-            if pretrained:
-                self.encoder = torch.hub.load('facebookresearch/dinov2', 'dinov2_vitb14')
-                for param in self.encoder.parameters():
-                    param.requires_grad = False
-            else:
-                self.encoder = torch.hub.load('facebookresearch/dinov2', 'dinov2_vitb14', pretrained=False)
-
-        self.encoder_dim = 768  # DinoV2-base output dimension
-        self.patch_size = 14    # DinoV2 patch size
-        self.num_patches = image_size // self.patch_size  # 224 // 14 = 16
-
-        # Spatial Softmax to extract coordinates from patch tokens
-        self.spatial_softmax = SpatialSoftmax(
-            height=self.num_patches,
-            width=self.num_patches,
-            channel=self.encoder_dim
-        )
-
-        # Spatial softmax outputs (x, y) for each of 768 channels = 1536 features
-        spatial_features_dim = self.encoder_dim * 2
+        # Visual encoder: ResNet-18
+        weights = models.ResNet18_Weights.DEFAULT if pretrained else None
+        resnet = models.resnet18(weights=weights)
+        self.encoder = nn.Sequential(*list(resnet.children())[:-1])
+        self.encoder_dim = 512
 
         # Action prediction heads (one per action dimension)
         self.action_heads = nn.ModuleList([
             nn.Sequential(
-                nn.Linear(spatial_features_dim, hidden_dim),
+                nn.Linear(self.encoder_dim, hidden_dim),
                 nn.LayerNorm(hidden_dim),
                 nn.ReLU(inplace=True),
                 nn.Dropout(dropout),
@@ -368,24 +208,11 @@ class ProxyModelDiscrete(nn.Module):
                 - logits: [B, action_dim, num_bins]
                 - predicted_actions: [B, action_dim] (continuous, from argmax)
         """
-        # Encode images with DinoV2 and apply spatial softmax
-        # Handle both transformers and torch.hub APIs
-        if hasattr(self.encoder, 'forward_features'):
-            features = self.encoder.forward_features(images)
-        else:
-            outputs = self.encoder(images)
-            features = outputs.last_hidden_state
-
-        patch_tokens = features[:, 1:, :]
-        B = patch_tokens.shape[0]
-        patch_tokens = patch_tokens.transpose(1, 2).reshape(
-            B, self.encoder_dim, self.num_patches, self.num_patches
-        )
-        spatial_features = self.spatial_softmax(patch_tokens)  # [B, 1536]
+        features = self.encoder(images).flatten(1)
 
         logits_list = []
         for head in self.action_heads:
-            logits_list.append(head(spatial_features))
+            logits_list.append(head(features))
 
         logits = torch.stack(logits_list, dim=1)  # [B, action_dim, num_bins]
 
@@ -467,7 +294,7 @@ def create_proxy_model(
 
     model = ProxyModel(
         action_dim=model_config.get("action_dim", 7),
-        hidden_dim=model_config.get("hidden_dim", 768),
+        hidden_dim=model_config.get("hidden_dim", 512),
         pretrained=model_config.get("pretrained_backbone", True),
     )
 

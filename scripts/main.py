@@ -99,9 +99,9 @@ def main():
     parser.add_argument(
         "--metric",
         type=str,
-        choices=["error", "entropy"],
-        default="error",
-        help="Scoring metric: 'error' (L2) or 'entropy' (requires discrete model)",
+        choices=["error", "entropy", "temporal"],
+        default=None,
+        help="Scoring metric: 'error' (L2), 'entropy' (requires discrete model), or 'temporal' (temporal surprise)",
     )
     args = parser.parse_args()
 
@@ -124,9 +124,15 @@ def main():
     if "scoring" not in config:
         config["scoring"] = {}
     config["scoring"]["top_k_percent"] = args.top_k
-    # Map CLI metric to scorer config
-    metric_map = {"error": "action_error", "entropy": "action_entropy"}
-    config["scoring"]["metric"] = metric_map[args.metric]
+
+    # Map CLI metric to scorer config (if provided)
+    if args.metric is not None:
+        metric_map = {
+            "error": "action_error",
+            "entropy": "action_entropy",
+            "temporal": "temporal_surprise"
+        }
+        config["scoring"]["metric"] = metric_map[args.metric]
 
     # Get device
     device = get_device(config)
@@ -148,6 +154,11 @@ def main():
     print("=" * 60 + "\n")
 
     data_config = config.get("data", {})
+    scoring_config = config.get("scoring", {})
+
+    # Check if temporal context is needed for temporal_surprise metric
+    metric = scoring_config.get("metric", "action_error")
+    return_temporal = (metric == "temporal_surprise")
 
     if args.synthetic:
         print(f"Using synthetic dataset with {args.num_samples} samples")
@@ -159,12 +170,15 @@ def main():
     else:
         dataset_name = data_config.get("dataset_name", "aloha_sim_transfer_cube_scripted")
         print(f"Loading dataset: {dataset_name}")
+        if return_temporal:
+            print("  Loading with temporal context for temporal_surprise metric")
 
         dataset = load_lerobot_dataset(
             dataset_name=dataset_name,
             image_size=data_config.get("image_size", 224),
             max_samples=args.max_samples,
             normalize_actions=data_config.get("normalize_actions", True),
+            return_temporal=return_temporal,
         )
 
     action_dim = dataset.get_action_dim()
