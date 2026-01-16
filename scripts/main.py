@@ -33,7 +33,12 @@ import torch
 from dacs.dataset import load_lerobot_dataset, SyntheticDataset, create_dataloader
 from dacs.model import ProxyModel, ProxyModelDiscrete
 from dacs.trainer import ProxyTrainer
-from dacs.scorer import ActionScorer, score_and_select_coreset, visualize_scores
+from dacs.scorer import (
+    ActionScorer,
+    score_and_select_coreset,
+    visualize_scores,
+    score_dataset_tss,  # Model-free TSS scoring
+)
 
 
 def get_device(config: dict) -> str:
@@ -156,9 +161,12 @@ def main():
     data_config = config.get("data", {})
     scoring_config = config.get("scoring", {})
 
-    # Check if temporal context is needed for temporal_surprise metric
+    # Check which metric we're using
     metric = scoring_config.get("metric", "action_error")
-    return_temporal = (metric == "temporal_surprise")
+    use_tss = (metric == "temporal_surprise")
+
+    # TSS doesn't need temporal context from dataset - it computes from consecutive frames
+    return_temporal = False
 
     if args.synthetic:
         print(f"Using synthetic dataset with {args.num_samples} samples")
@@ -170,8 +178,8 @@ def main():
     else:
         dataset_name = data_config.get("dataset_name", "aloha_sim_transfer_cube_scripted")
         print(f"Loading dataset: {dataset_name}")
-        if return_temporal:
-            print("  Loading with temporal context for temporal_surprise metric")
+        if use_tss:
+            print("  Using TSS (model-free scoring) - no images needed for scoring")
 
         dataset = load_lerobot_dataset(
             dataset_name=dataset_name,
@@ -205,70 +213,81 @@ def main():
     )
 
     # =========================================================================
-    # Step 2: Train Proxy Model
+    # Step 2: Train Proxy Model (SKIP for TSS - model-free)
     # =========================================================================
-    checkpoint_path = proxy_dir / "final_model.pt"
 
-    if args.skip_training and checkpoint_path.exists():
+    if use_tss:
+        # TSS is model-free - skip training entirely!
         print("\n" + "=" * 60)
-        print("Step 2: Loading Existing Proxy Model")
+        print("Step 2: SKIPPED (TSS is model-free)")
         print("=" * 60 + "\n")
-
-        checkpoint = torch.load(checkpoint_path, map_location=device)
-        model_config = config.get("model", {})
-
-        if args.metric == "entropy":
-            model = ProxyModelDiscrete(
-                action_dim=model_config.get("action_dim", 7),
-                num_bins=model_config.get("num_bins", 256),
-                hidden_dim=model_config.get("hidden_dim", 768),
-                pretrained=False,
-            )
-        else:
-            model = ProxyModel(
-                action_dim=model_config.get("action_dim", 7),
-                hidden_dim=model_config.get("hidden_dim", 768),
-                pretrained=False,
-            )
-        model.load_state_dict(checkpoint["model_state_dict"])
-        print(f"Loaded proxy model from {checkpoint_path}")
+        print("TSS scoring uses only action vectors - no model training needed.")
+        model = None
 
     else:
-        print("\n" + "=" * 60)
-        print("Step 2: Training Proxy Model (1 Epoch)")
-        print("=" * 60 + "\n")
+        # Model-based metrics (action_error, action_entropy) need training
+        checkpoint_path = proxy_dir / "final_model.pt"
 
-        # Create model
-        model_config = config.get("model", {})
-        if args.metric == "entropy":
-            model = ProxyModelDiscrete(
-                action_dim=action_dim,
-                num_bins=model_config.get("num_bins", 256),
-                hidden_dim=model_config.get("hidden_dim", 768),
-                pretrained=model_config.get("pretrained_backbone", True),
-            )
+        if args.skip_training and checkpoint_path.exists():
+            print("\n" + "=" * 60)
+            print("Step 2: Loading Existing Proxy Model")
+            print("=" * 60 + "\n")
+
+            checkpoint = torch.load(checkpoint_path, map_location=device)
+            model_config = config.get("model", {})
+
+            if args.metric == "entropy":
+                model = ProxyModelDiscrete(
+                    action_dim=model_config.get("action_dim", 7),
+                    num_bins=model_config.get("num_bins", 256),
+                    hidden_dim=model_config.get("hidden_dim", 768),
+                    pretrained=False,
+                )
+            else:
+                model = ProxyModel(
+                    action_dim=model_config.get("action_dim", 7),
+                    hidden_dim=model_config.get("hidden_dim", 768),
+                    pretrained=False,
+                )
+            model.load_state_dict(checkpoint["model_state_dict"])
+            print(f"Loaded proxy model from {checkpoint_path}")
+
         else:
-            model = ProxyModel(
-                action_dim=action_dim,
-                hidden_dim=model_config.get("hidden_dim", 768),
-                pretrained=model_config.get("pretrained_backbone", True),
+            print("\n" + "=" * 60)
+            print("Step 2: Training Proxy Model (1 Epoch)")
+            print("=" * 60 + "\n")
+
+            # Create model
+            model_config = config.get("model", {})
+            if args.metric == "entropy":
+                model = ProxyModelDiscrete(
+                    action_dim=action_dim,
+                    num_bins=model_config.get("num_bins", 256),
+                    hidden_dim=model_config.get("hidden_dim", 768),
+                    pretrained=model_config.get("pretrained_backbone", True),
+                )
+            else:
+                model = ProxyModel(
+                    action_dim=action_dim,
+                    hidden_dim=model_config.get("hidden_dim", 768),
+                    pretrained=model_config.get("pretrained_backbone", True),
+                )
+
+            num_params = sum(p.numel() for p in model.parameters())
+            print(f"Proxy model: {num_params:,} parameters")
+
+            # Train
+            trainer = ProxyTrainer(
+                model=model,
+                train_loader=train_loader,
+                val_loader=None,
+                config=config,
+                device=device,
+                output_dir=str(proxy_dir),
             )
 
-        num_params = sum(p.numel() for p in model.parameters())
-        print(f"Proxy model: {num_params:,} parameters")
-
-        # Train
-        trainer = ProxyTrainer(
-            model=model,
-            train_loader=train_loader,
-            val_loader=None,
-            config=config,
-            device=device,
-            output_dir=str(proxy_dir),
-        )
-
-        metrics = trainer.train()
-        print(f"Training complete. Final loss: {metrics['final_train_loss']:.4f}")
+            metrics = trainer.train()
+            print(f"Training complete. Final loss: {metrics['final_train_loss']:.4f}")
 
     # =========================================================================
     # Step 3: Score Dataset and Select Coreset
@@ -277,16 +296,25 @@ def main():
     print("Step 3: Scoring Dataset and Selecting Coreset")
     print("=" * 60 + "\n")
 
-    model = model.to(device)
-    model.eval()
+    if use_tss:
+        # Model-free TSS scoring
+        indices, scores, selected_indices = score_dataset_tss(
+            dataset=dataset,
+            config=config,
+            output_dir=str(scores_dir),
+        )
+    else:
+        # Model-based scoring
+        model = model.to(device)
+        model.eval()
 
-    indices, scores, selected_indices = score_and_select_coreset(
-        model=model,
-        dataset=dataset,
-        config=config,
-        device=device,
-        output_dir=str(scores_dir),
-    )
+        indices, scores, selected_indices = score_and_select_coreset(
+            model=model,
+            dataset=dataset,
+            config=config,
+            device=device,
+            output_dir=str(scores_dir),
+        )
 
     # Generate visualization
     print("\nGenerating visualization...")
@@ -300,12 +328,14 @@ def main():
     print("=" * 60 + "\n")
 
     print("Summary:")
+    print(f"  Scoring method: {'TSS (model-free)' if use_tss else 'Model-based'}")
     print(f"  Total samples: {len(dataset)}")
     print(f"  Coreset size: {len(selected_indices)} ({args.top_k}%)")
     print(f"  Training compute reduction: {100/args.top_k:.1f}x")
     print()
     print("Output files:")
-    print(f"  Proxy model: {proxy_dir}/final_model.pt")
+    if not use_tss:
+        print(f"  Proxy model: {proxy_dir}/final_model.pt")
     print(f"  All scores: {scores_dir}/all_scores.json")
     print(f"  Coreset indices: {scores_dir}/coreset_indices.npy")
     print(f"  Score distribution: {scores_dir}/score_distribution.png")

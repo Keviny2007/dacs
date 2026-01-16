@@ -36,7 +36,8 @@ training:
 scoring:
   metric: "temporal_surprise"  # Options: "action_error", "action_entropy", "temporal_surprise"
   top_k_percent: 30  # Keep top 30% "hard" samples
-  lambda_recon: 1.0  # Weight for reconstruction error in temporal_surprise (default: 1.0)
+  gamma_gripper: 1.0  # Weight for gripper changes in temporal_surprise (default: 1.0)
+  normalize_by_episode: true  # Z-score normalize scores within each episode (converts absolute magnitude to relative surprise)
   output_dir: "scored_data"
 
 # Logging

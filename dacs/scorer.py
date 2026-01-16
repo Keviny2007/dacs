@@ -1,9 +1,10 @@
 """
-Action Scorer for DACS Phase 2.
+Action Scorer for DACS.
 
-Computes "Dynamics Surprise" scores for each training sample using the
-trained proxy model. High scores indicate "hard" samples that should be
-included in the coreset.
+Provides multiple scoring methods:
+1. TSS (Temporal Surprise Scoring) - Model-free, based on action dynamics
+2. Action Error - Based on proxy model prediction error
+3. Action Entropy - Based on proxy model uncertainty
 """
 
 import os
@@ -17,9 +18,273 @@ import json
 from dacs.model import ProxyModel, ProxyModelDiscrete
 
 
+# =============================================================================
+# Standalone TSS (Temporal Surprise Scoring) - No model needed
+# =============================================================================
+
+def compute_tss_scores(
+    dataset: Dataset,
+    gamma_gripper: float = 1.0,
+    gripper_idx: int = -1,
+    stationary_threshold: float = 1e-6,
+    show_progress: bool = True,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Compute Temporal Surprise Scores for all samples in a dataset.
+
+    This is a MODEL-FREE scoring method that only uses action vectors.
+    No training or neural network inference required.
+
+    Formula:
+        S(x_t) = D_cos(m_t, m_{t-1}) + γ * |g_t - g_{t-1}|
+
+    Where:
+        - m_t = motion components (position + orientation)
+        - g_t = gripper state
+        - D_cos = cosine distance (1 - cosine_similarity)
+
+    Args:
+        dataset: Dataset with 'action' field (and 'prev_action' if return_temporal=True)
+        gamma_gripper: Weight for gripper change component
+        gripper_idx: Index of gripper dimension (-1 for last)
+        stationary_threshold: Threshold for considering robot stationary
+        show_progress: Whether to show progress bar
+
+    Returns:
+        Tuple of (indices, scores) arrays
+    """
+    print(f"Computing TSS scores (model-free)...")
+    print(f"  Gamma (gripper weight): {gamma_gripper}")
+    print(f"  Gripper index: {gripper_idx}")
+
+    # Check if dataset has episode info for boundary detection
+    sample = dataset[0]
+
+    # Try to detect episode index field
+    has_episode_info = False
+    episode_key = None
+    if hasattr(dataset, 'lerobot_dataset'):
+        # LeRobot dataset - check underlying data
+        try:
+            lerobot_sample = dataset.lerobot_dataset[0]
+            if 'episode_index' in lerobot_sample:
+                has_episode_info = True
+                episode_key = 'episode_index'
+        except:
+            pass
+
+    if has_episode_info:
+        print(f"  Detected episode boundaries (using '{episode_key}')")
+    else:
+        print("  No episode info found - treating entire dataset as one episode")
+
+    all_indices = []
+    all_scores = []
+    boundary_count = 0
+
+    n_samples = len(dataset)
+    iterator = tqdm(range(n_samples), desc="Scoring") if show_progress else range(n_samples)
+
+    prev_action = None
+    prev_episode = None
+
+    for idx in iterator:
+        sample = dataset[idx]
+        action = sample["action"]
+
+        # Convert to numpy if tensor
+        if isinstance(action, torch.Tensor):
+            action = action.numpy()
+
+        # Get current episode (if available)
+        current_episode = None
+        if has_episode_info:
+            try:
+                lerobot_sample = dataset.lerobot_dataset[idx]
+                ep_idx = lerobot_sample[episode_key]
+                current_episode = ep_idx.item() if hasattr(ep_idx, 'item') else ep_idx
+            except:
+                pass
+
+        # Check if this is the first frame of a new episode
+        is_episode_boundary = (
+            prev_action is None or  # First frame of dataset
+            (has_episode_info and current_episode != prev_episode)  # New episode
+        )
+
+        if is_episode_boundary:
+            # First frame of episode: no previous action to compare
+            # Set score to 0 (neutral - not surprising, not boring)
+            score = 0.0
+            boundary_count += 1
+        else:
+            # Normal case: compute TSS score
+            score = _compute_single_tss(
+                action, prev_action, gamma_gripper, gripper_idx, stationary_threshold
+            )
+
+        all_indices.append(idx)
+        all_scores.append(score)
+
+        # Cache for next iteration
+        prev_action = action.copy()
+        prev_episode = current_episode
+
+    indices = np.array(all_indices)
+    scores = np.array(all_scores)
+
+    print(f"\nTSS scoring complete:")
+    print(f"  Samples scored: {len(scores)}")
+    print(f"  Episode boundaries (score=0): {boundary_count}")
+    print(f"  Score mean: {scores.mean():.4f}")
+    print(f"  Score std: {scores.std():.4f}")
+    print(f"  Score range: [{scores.min():.4f}, {scores.max():.4f}]")
+
+    return indices, scores
+
+
+def _compute_single_tss(
+    action: np.ndarray,
+    prev_action: np.ndarray,
+    gamma_gripper: float,
+    gripper_idx: int,
+    stationary_threshold: float,
+) -> float:
+    """Compute TSS score for a single frame."""
+    # Handle gripper index
+    if gripper_idx < 0:
+        gripper_idx = len(action) + gripper_idx
+
+    # Split into motion and gripper
+    motion = action[:gripper_idx]
+    motion_prev = prev_action[:gripper_idx]
+    gripper = action[gripper_idx]
+    gripper_prev = prev_action[gripper_idx]
+
+    # Compute direction change (cosine distance)
+    motion_norm = np.linalg.norm(motion)
+    motion_prev_norm = np.linalg.norm(motion_prev)
+
+    t_stationary = motion_norm < stationary_threshold
+    prev_stationary = motion_prev_norm < stationary_threshold
+
+    if t_stationary and prev_stationary:
+        # Both stationary - no direction change
+        direction_change = 0.0
+    elif t_stationary or prev_stationary:
+        # One stationary - transition to/from motion
+        direction_change = 1.0
+    else:
+        # Normal case - compute cosine distance
+        cos_sim = np.dot(motion, motion_prev) / (motion_norm * motion_prev_norm + 1e-8)
+        cos_sim = np.clip(cos_sim, -1.0, 1.0)
+        direction_change = 1.0 - cos_sim
+
+    # Compute gripper change
+    gripper_change = abs(gripper - gripper_prev)
+
+    # Combined score
+    score = direction_change + gamma_gripper * gripper_change
+
+    return float(score)
+
+
+def score_dataset_tss(
+    dataset: Dataset,
+    config: Dict[str, Any],
+    output_dir: str = "scored_data",
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    High-level function to score a dataset using TSS and select coreset.
+
+    This is a MODEL-FREE alternative to score_and_select_coreset().
+
+    Args:
+        dataset: Dataset to score
+        config: Configuration dictionary
+        output_dir: Directory to save results
+
+    Returns:
+        Tuple of (all_indices, all_scores, selected_indices)
+    """
+    scoring_config = config.get("scoring", {})
+    top_k = scoring_config.get("top_k_percent", 30)
+    gamma_gripper = scoring_config.get("gamma_gripper", 1.0)
+    normalize_by_episode = scoring_config.get("normalize_by_episode", False)
+
+    # Compute TSS scores (no model needed!)
+    indices, scores = compute_tss_scores(
+        dataset=dataset,
+        gamma_gripper=gamma_gripper,
+    )
+
+    # Store original scores
+    original_scores = scores.copy()
+
+    # Normalize by episode if requested
+    normalization_stats = None
+    if normalize_by_episode:
+        print("\n" + "=" * 60)
+        scores, normalization_stats = normalize_scores_by_episode(scores, dataset, indices)
+        print("=" * 60 + "\n")
+
+    # Select coreset (top-k% highest scores)
+    k = int(len(indices) * (top_k / 100.0))
+    top_k_positions = np.argsort(scores)[-k:]
+    selected_indices = indices[top_k_positions]
+
+    print(f"\nSelected {len(selected_indices)} samples ({top_k}% of {len(indices)})")
+    print(f"Score threshold: {scores[top_k_positions[0]]:.4f}")
+
+    # Save results
+    os.makedirs(output_dir, exist_ok=True)
+
+    score_data = {
+        "indices": indices.tolist(),
+        "scores": scores.tolist(),
+        "metric": "temporal_surprise",
+        "gamma_gripper": gamma_gripper,
+    }
+    if normalize_by_episode:
+        score_data["original_scores"] = original_scores.tolist()
+        score_data["normalization"] = "z-score within episode"
+        score_data["normalization_stats"] = normalization_stats
+
+    with open(os.path.join(output_dir, "all_scores.json"), "w") as f:
+        json.dump(score_data, f)
+
+    np.save(os.path.join(output_dir, "coreset_indices.npy"), selected_indices)
+
+    # Save summary statistics
+    stats = {
+        "total_samples": len(indices),
+        "coreset_size": len(selected_indices),
+        "top_k_percent": top_k,
+        "metric": "temporal_surprise",
+        "gamma_gripper": gamma_gripper,
+        "normalize_by_episode": normalize_by_episode,
+        "score_mean": float(scores.mean()),
+        "score_std": float(scores.std()),
+        "score_min": float(scores.min()),
+        "score_max": float(scores.max()),
+        "coreset_score_threshold": float(scores[top_k_positions[0]]),
+    }
+
+    with open(os.path.join(output_dir, "stats.json"), "w") as f:
+        json.dump(stats, f, indent=2)
+
+    print(f"\nResults saved to {output_dir}/")
+
+    return indices, scores, selected_indices
+
+
+# =============================================================================
+# Model-based scoring (Action Error, Action Entropy)
+# =============================================================================
+
 class ActionScorer:
     """
-    Scores training samples by action prediction error.
+    Scores training samples by action prediction error or temporal surprise.
 
     After the proxy model is trained, this class runs inference over the
     entire dataset and computes a "surprise score" for each sample.
@@ -27,7 +292,8 @@ class ActionScorer:
     Supported scoring metrics:
     1. Action Error (L2): How much the proxy's prediction differs from ground truth
     2. Action Entropy: How uncertain the proxy is about the action (discrete model only)
-    3. Temporal Surprise: Action change + visual reconstruction error
+    3. Temporal Surprise: Direction change (cosine) + gripper change
+       S(x_t) = D_cos(m_t, m_{t-1}) + γ * |g_t - g_{t-1}|
     """
 
     def __init__(
@@ -35,19 +301,25 @@ class ActionScorer:
         model: ProxyModel,
         device: str = "cuda",
         metric: str = "action_error",
-        lambda_recon: float = 1.0,
+        gamma_gripper: float = 1.0,
+        gripper_idx: int = -1,
+        stationary_threshold: float = 1e-6,
     ):
         """
         Args:
             model: Trained proxy model
             device: Device to run scoring on
             metric: Scoring metric ("action_error", "action_entropy", or "temporal_surprise")
-            lambda_recon: Weight for reconstruction error in temporal_surprise metric
+            gamma_gripper: Weight for gripper change in temporal_surprise metric
+            gripper_idx: Index of gripper dimension in action vector (-1 for last)
+            stationary_threshold: Threshold for considering robot stationary (for cosine edge case)
         """
         self.model = model
         self.device = device
         self.metric = metric
-        self.lambda_recon = lambda_recon
+        self.gamma_gripper = gamma_gripper
+        self.gripper_idx = gripper_idx
+        self.stationary_threshold = stationary_threshold
 
         self.model.eval()
         self.model.to(device)
@@ -91,17 +363,15 @@ class ActionScorer:
                             "action_entropy metric requires ProxyModelDiscrete"
                         )
                 elif self.metric == "temporal_surprise":
-                    # Need temporal context
-                    if "prev_image" not in batch or "next_image" not in batch:
+                    # Need previous action for temporal context
+                    if "prev_action" not in batch:
                         raise ValueError(
                             "temporal_surprise metric requires dataset with temporal context. "
                             "Set return_temporal=True in dataset."
                         )
-                    prev_images = batch["prev_image"].to(self.device)
-                    next_images = batch["next_image"].to(self.device)
                     prev_actions = batch["prev_action"].to(self.device)
                     scores = self._compute_temporal_surprise(
-                        images, target_actions, prev_images, next_images, prev_actions
+                        target_actions, prev_actions
                     )
                 else:
                     raise ValueError(f"Unknown metric: {self.metric}")
@@ -123,39 +393,60 @@ class ActionScorer:
 
     def _compute_temporal_surprise(
         self,
-        images: torch.Tensor,
         actions: torch.Tensor,
-        prev_images: torch.Tensor,
-        next_images: torch.Tensor,
         prev_actions: torch.Tensor,
     ) -> torch.Tensor:
         """
         Compute temporal surprise score.
 
-        S(x_t) = ||a_t - a_{t-1}|| + λ * ||x_t - Interp(x_{t-1}, x_{t+1})||
+        S(x_t) = D_cos(m_t, m_{t-1}) + γ * |g_t - g_{t-1}|
+
+        Where:
+            - m_t = a_t[0:-1] (motion components: position + orientation)
+            - g_t = a_t[-1] (gripper state)
+            - D_cos(a, b) = 1 - cos(a, b) (cosine distance)
 
         Args:
-            images: Current observations [B, C, H, W]
             actions: Current actions [B, action_dim]
-            prev_images: Previous observations [B, C, H, W]
-            next_images: Next observations [B, C, H, W]
             prev_actions: Previous actions [B, action_dim]
 
         Returns:
             Surprise scores [B]
         """
-        # 1. Action change: ||a_t - a_{t-1}||
-        action_change = torch.norm(actions - prev_actions, p=2, dim=1)
+        # Split action into motion and gripper components
+        gripper_idx = self.gripper_idx if self.gripper_idx >= 0 else actions.shape[1] + self.gripper_idx
 
-        # 2. Reconstruction error: ||x_t - Interp(x_{t-1}, x_{t+1})||
-        # Simple linear interpolation in pixel space
-        interpolated = 0.5 * (prev_images + next_images)
-        reconstruction_error = torch.norm(
-            (images - interpolated).flatten(1), p=2, dim=1
-        )
+        motion_t = actions[:, :gripper_idx]
+        motion_prev = prev_actions[:, :gripper_idx]
+        gripper_t = actions[:, gripper_idx]
+        gripper_prev = prev_actions[:, gripper_idx]
+
+        # 1. Direction change: cosine distance for motion
+        # Handle stationary robot edge case
+        motion_t_norm = torch.norm(motion_t, p=2, dim=1, keepdim=True)
+        motion_prev_norm = torch.norm(motion_prev, p=2, dim=1, keepdim=True)
+
+        # Check if either is stationary
+        t_stationary = (motion_t_norm.squeeze() < self.stationary_threshold)
+        prev_stationary = (motion_prev_norm.squeeze() < self.stationary_threshold)
+        both_stationary = t_stationary & prev_stationary
+        one_stationary = t_stationary ^ prev_stationary  # XOR
+
+        # Compute cosine similarity (with epsilon for numerical stability)
+        cos_sim = torch.nn.functional.cosine_similarity(motion_t, motion_prev, dim=1, eps=1e-8)
+        direction_change = 1.0 - cos_sim
+
+        # Handle edge cases:
+        # - Both stationary: direction_change = 0 (no movement to compare)
+        # - One stationary: direction_change = 1 (transition to/from motion)
+        direction_change = torch.where(both_stationary, torch.zeros_like(direction_change), direction_change)
+        direction_change = torch.where(one_stationary, torch.ones_like(direction_change), direction_change)
+
+        # 2. Gripper change: absolute difference
+        gripper_change = torch.abs(gripper_t - gripper_prev)
 
         # Combined score
-        surprise_score = action_change + self.lambda_recon * reconstruction_error
+        surprise_score = direction_change + self.gamma_gripper * gripper_change
 
         return surprise_score
 
@@ -364,6 +655,90 @@ class WeightedDataset(Dataset):
         }
 
 
+def normalize_scores_by_episode(
+    scores: np.ndarray,
+    dataset: Dataset,
+    indices: np.ndarray,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """
+    Z-score normalize scores within each episode.
+
+    Converts absolute magnitude scores into relative surprise scores.
+    This ensures that the "hardest" moment in a fine-motor task gets the same
+    weight as the hardest moment in a gross-motor task.
+
+    Args:
+        scores: Raw scores [N]
+        dataset: Dataset (must have episode information)
+        indices: Sample indices [N]
+
+    Returns:
+        Tuple of:
+            - normalized_scores: Z-score normalized within episodes [N]
+            - stats: Dictionary with normalization statistics
+    """
+    print("Normalizing scores by episode (z-score within each episode)...")
+
+    # Extract episode IDs from dataset
+    episode_ids = []
+    for idx in indices:
+        try:
+            sample = dataset.lerobot_dataset[int(idx)]
+            if hasattr(sample, 'episode_index'):
+                episode_id = sample.episode_index.item()
+            elif 'episode_index' in sample:
+                episode_id = sample['episode_index'].item()
+            else:
+                # Fallback: use frame_index to estimate episode
+                episode_id = sample.get('frame_index', idx).item() // 100
+        except Exception:
+            # If all else fails, treat each sample as its own episode
+            episode_id = idx
+
+        episode_ids.append(episode_id)
+
+    episode_ids = np.array(episode_ids)
+    unique_episodes = np.unique(episode_ids)
+
+    print(f"  Found {len(unique_episodes)} unique episodes")
+
+    # Normalize within each episode
+    normalized_scores = np.zeros_like(scores)
+    episode_lengths = []
+    zero_std_episodes = 0
+
+    for episode_id in unique_episodes:
+        episode_mask = episode_ids == episode_id
+        episode_scores = scores[episode_mask]
+
+        episode_lengths.append(len(episode_scores))
+
+        # Z-score: (x - μ) / σ
+        mean = episode_scores.mean()
+        std = episode_scores.std()
+
+        if std > 1e-8:
+            normalized_scores[episode_mask] = (episode_scores - mean) / std
+        else:
+            # All scores same in episode, set to 0
+            normalized_scores[episode_mask] = 0.0
+            zero_std_episodes += 1
+
+    stats = {
+        "num_episodes": len(unique_episodes),
+        "mean_episode_length": float(np.mean(episode_lengths)),
+        "zero_std_episodes": zero_std_episodes,
+        "normalized_mean": float(normalized_scores.mean()),
+        "normalized_std": float(normalized_scores.std()),
+    }
+
+    print(f"  Mean episode length: {stats['mean_episode_length']:.1f} frames")
+    print(f"  Zero-variance episodes: {zero_std_episodes}")
+    print(f"  Normalized score range: [{normalized_scores.min():.4f}, {normalized_scores.max():.4f}]")
+
+    return normalized_scores, stats
+
+
 def score_and_select_coreset(
     model: ProxyModel,
     dataset: Dataset,
@@ -387,10 +762,11 @@ def score_and_select_coreset(
     scoring_config = config.get("scoring", {})
     metric = scoring_config.get("metric", "action_error")
     top_k = scoring_config.get("top_k_percent", 30)
-    lambda_recon = scoring_config.get("lambda_recon", 1.0)
+    gamma_gripper = scoring_config.get("gamma_gripper", 1.0)
+    normalize_by_episode = scoring_config.get("normalize_by_episode", False)
 
     # Create scorer
-    scorer = ActionScorer(model, device=device, metric=metric, lambda_recon=lambda_recon)
+    scorer = ActionScorer(model, device=device, metric=metric, gamma_gripper=gamma_gripper)
 
     # Create dataloader for scoring (no shuffle, to preserve indices)
     dataloader = DataLoader(
@@ -405,6 +781,16 @@ def score_and_select_coreset(
     print(f"Scoring {len(dataset)} samples using {metric} metric...")
     indices, scores = scorer.score_dataset(dataloader)
 
+    # Store original scores
+    original_scores = scores.copy()
+
+    # Normalize by episode if requested
+    normalization_stats = None
+    if normalize_by_episode:
+        print("\n" + "=" * 60)
+        scores, normalization_stats = normalize_scores_by_episode(scores, dataset, indices)
+        print("=" * 60 + "\n")
+
     # Select coreset
     print(f"\nSelecting top {top_k}% hardest samples...")
     selected_indices = scorer.select_coreset(indices, scores, top_k)
@@ -412,11 +798,19 @@ def score_and_select_coreset(
     # Save results
     os.makedirs(output_dir, exist_ok=True)
 
-    scorer.save_scores(
-        indices,
-        scores,
-        os.path.join(output_dir, "all_scores.json"),
-    )
+    # Save scores (with both original and normalized if applicable)
+    score_data = {
+        "indices": indices.tolist(),
+        "scores": scores.tolist(),
+        "metric": metric,
+    }
+    if normalize_by_episode:
+        score_data["original_scores"] = original_scores.tolist()
+        score_data["normalization"] = "z-score within episode"
+        score_data["normalization_stats"] = normalization_stats
+
+    with open(os.path.join(output_dir, "all_scores.json"), "w") as f:
+        json.dump(score_data, f)
 
     np.save(
         os.path.join(output_dir, "coreset_indices.npy"),
@@ -429,6 +823,7 @@ def score_and_select_coreset(
         "coreset_size": len(selected_indices),
         "top_k_percent": top_k,
         "metric": metric,
+        "normalize_by_episode": normalize_by_episode,
         "score_mean": float(scores.mean()),
         "score_std": float(scores.std()),
         "score_min": float(scores.min()),
@@ -436,13 +831,22 @@ def score_and_select_coreset(
         "coreset_score_threshold": float(scores[np.argsort(scores)[-len(selected_indices)]]),
     }
 
+    if normalize_by_episode:
+        stats["original_score_mean"] = float(original_scores.mean())
+        stats["original_score_std"] = float(original_scores.std())
+        stats["original_score_range"] = [float(original_scores.min()), float(original_scores.max())]
+
     with open(os.path.join(output_dir, "stats.json"), "w") as f:
         json.dump(stats, f, indent=2)
 
     print(f"\nResults saved to {output_dir}/")
     print(f"Score statistics:")
-    print(f"  Mean: {stats['score_mean']:.4f}")
-    print(f"  Std: {stats['score_std']:.4f}")
+    if normalize_by_episode:
+        print(f"  Original - Mean: {stats['original_score_mean']:.4f}, Std: {stats['original_score_std']:.4f}")
+        print(f"  Normalized - Mean: {stats['score_mean']:.4f}, Std: {stats['score_std']:.4f}")
+    else:
+        print(f"  Mean: {stats['score_mean']:.4f}")
+        print(f"  Std: {stats['score_std']:.4f}")
     print(f"  Range: [{stats['score_min']:.4f}, {stats['score_max']:.4f}]")
 
     return indices, scores, selected_indices
