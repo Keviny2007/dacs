@@ -57,81 +57,94 @@ def compute_tss_scores(
     print(f"  Gamma (gripper weight): {gamma_gripper}")
     print(f"  Gripper index: {gripper_idx}")
 
-    # Check if dataset has episode info for boundary detection
-    sample = dataset[0]
+    n_samples = len(dataset)
 
-    # Try to detect episode index field
-    has_episode_info = False
-    episode_key = None
+    # Try to get actions directly from underlying LeRobot dataset (FAST path)
+    # This avoids loading images which is the bottleneck
+    actions = None
+    episode_indices = None
+
     if hasattr(dataset, 'lerobot_dataset'):
-        # LeRobot dataset - check underlying data
+        lerobot_ds = dataset.lerobot_dataset
         try:
-            lerobot_sample = dataset.lerobot_dataset[0]
-            if 'episode_index' in lerobot_sample:
-                has_episode_info = True
-                episode_key = 'episode_index'
-        except:
-            pass
+            # LeRobot datasets store data in a HuggingFace dataset
+            # We can access the underlying data directly
+            if hasattr(lerobot_ds, 'hf_dataset'):
+                hf_ds = lerobot_ds.hf_dataset
+                print("  Fast path: extracting actions directly from HuggingFace dataset...")
 
-    if has_episode_info:
-        print(f"  Detected episode boundaries (using '{episode_key}')")
-    else:
-        print("  No episode info found - treating entire dataset as one episode")
+                # Get all actions at once (very fast - no image loading)
+                if 'action' in hf_ds.column_names:
+                    actions = np.array(hf_ds['action'][:n_samples])
+                    print(f"  Loaded {len(actions)} actions directly")
 
-    all_indices = []
-    all_scores = []
+                # Get episode indices if available
+                if 'episode_index' in hf_ds.column_names:
+                    episode_indices = np.array(hf_ds['episode_index'][:n_samples])
+                    print(f"  Loaded episode indices ({len(np.unique(episode_indices))} episodes)")
+
+        except Exception as e:
+            print(f"  Fast path failed ({e}), falling back to slow iteration...")
+
+    # Fallback: iterate through dataset (SLOW - loads images)
+    if actions is None:
+        print("  Slow path: iterating through dataset...")
+        actions = []
+        episode_indices = []
+
+        iterator = tqdm(range(n_samples), desc="Loading actions") if show_progress else range(n_samples)
+        for idx in iterator:
+            sample = dataset[idx]
+            action = sample["action"]
+            if isinstance(action, torch.Tensor):
+                action = action.numpy()
+            actions.append(action)
+
+            # Try to get episode index
+            if hasattr(dataset, 'lerobot_dataset'):
+                try:
+                    lerobot_sample = dataset.lerobot_dataset[idx]
+                    if 'episode_index' in lerobot_sample:
+                        ep_idx = lerobot_sample['episode_index']
+                        episode_indices.append(ep_idx.item() if hasattr(ep_idx, 'item') else ep_idx)
+                except:
+                    pass
+
+        actions = np.array(actions)
+        episode_indices = np.array(episode_indices) if episode_indices else None
+
+    # Now compute TSS scores (vectorized where possible)
+    print("  Computing TSS scores...")
+    has_episode_info = episode_indices is not None and len(episode_indices) == len(actions)
+
+    scores = np.zeros(n_samples)
     boundary_count = 0
 
-    n_samples = len(dataset)
+    # Handle gripper index
+    if gripper_idx < 0:
+        gripper_idx = actions.shape[1] + gripper_idx
+
     iterator = tqdm(range(n_samples), desc="Scoring") if show_progress else range(n_samples)
 
-    prev_action = None
-    prev_episode = None
-
     for idx in iterator:
-        sample = dataset[idx]
-        action = sample["action"]
+        # Check for episode boundary
+        is_boundary = (idx == 0)
+        if has_episode_info and idx > 0:
+            is_boundary = is_boundary or (episode_indices[idx] != episode_indices[idx - 1])
 
-        # Convert to numpy if tensor
-        if isinstance(action, torch.Tensor):
-            action = action.numpy()
-
-        # Get current episode (if available)
-        current_episode = None
-        if has_episode_info:
-            try:
-                lerobot_sample = dataset.lerobot_dataset[idx]
-                ep_idx = lerobot_sample[episode_key]
-                current_episode = ep_idx.item() if hasattr(ep_idx, 'item') else ep_idx
-            except:
-                pass
-
-        # Check if this is the first frame of a new episode
-        is_episode_boundary = (
-            prev_action is None or  # First frame of dataset
-            (has_episode_info and current_episode != prev_episode)  # New episode
-        )
-
-        if is_episode_boundary:
-            # First frame of episode: no previous action to compare
-            # Set score to 0 (neutral - not surprising, not boring)
-            score = 0.0
+        if is_boundary:
+            scores[idx] = 0.0
             boundary_count += 1
         else:
-            # Normal case: compute TSS score
-            score = _compute_single_tss(
-                action, prev_action, gamma_gripper, gripper_idx, stationary_threshold
+            scores[idx] = _compute_single_tss(
+                actions[idx],
+                actions[idx - 1],
+                gamma_gripper,
+                gripper_idx,
+                stationary_threshold,
             )
 
-        all_indices.append(idx)
-        all_scores.append(score)
-
-        # Cache for next iteration
-        prev_action = action.copy()
-        prev_episode = current_episode
-
-    indices = np.array(all_indices)
-    scores = np.array(all_scores)
+    indices = np.arange(n_samples)
 
     print(f"\nTSS scoring complete:")
     print(f"  Samples scored: {len(scores)}")
